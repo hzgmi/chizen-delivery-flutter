@@ -1,5 +1,7 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 
+import '../core/format.dart';
+
 // ───────────────────────── helpers ─────────────────────────
 
 String asString(dynamic v) {
@@ -569,6 +571,8 @@ class DeliveryOrder {
   late final bool isPaid;
   late final bool isCodMethod;
   late final double amountToCollect;
+  late final bool codCollected;
+  late final double codAmount;
   late final String paymentMethodLabel;
   late final String deliveryMgrId;
   late final String deliveryMgrName;

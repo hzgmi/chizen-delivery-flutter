@@ -267,7 +267,7 @@ class DeliveryService {
     return _safe(
       () => db
           .collection('notifications')
-          .where('userId', '==', uid)
+          .where('userId', isEqualTo: uid)
           .limit(200)
           .get(),
     );
@@ -280,7 +280,7 @@ class DeliveryService {
     return _safe(
       () => db
           .collection('receipts')
-          .where('deliveryMgrId', '==', uid)
+          .where('deliveryMgrId', isEqualTo: uid)
           .limit(200)
           .get(),
     );
@@ -338,8 +338,8 @@ class DeliveryService {
     }
 
     final queries = <Query<Map<String, dynamic>>>[
-      db.collection('commissions').where('employeeId', '==', uid).limit(500),
-      db.collection('commissions').where('userId', '==', uid).limit(200),
+      db.collection('commissions').where('employeeId', isEqualTo: uid).limit(500),
+      db.collection('commissions').where('userId', isEqualTo: uid).limit(200),
     ];
     final merged = <String, CommissionRecord>{};
     var succeeded = 0;
@@ -463,7 +463,7 @@ class DeliveryService {
     }
     return db
         .collection('notifications')
-        .where('userId', '==', uid)
+        .where('userId', isEqualTo: uid)
         .limit(200)
         .snapshots()
         .map((snap) {
@@ -496,7 +496,7 @@ class DeliveryService {
     }
     return db
         .collection('receipts')
-        .where('deliveryMgrId', '==', uid)
+        .where('deliveryMgrId', isEqualTo: uid)
         .limit(200);
   }
 
@@ -1056,7 +1056,7 @@ class DeliveryService {
       try {
         final accs = await db
             .collection('users')
-            .where('role', '==', 'accountant')
+            .where('role', isEqualTo: 'accountant')
             .get();
         final title = '📄 سند جديد للمراجعة';
         final body = 'طلب #${current.shortId} — ${formatMoney(current.total)}';
