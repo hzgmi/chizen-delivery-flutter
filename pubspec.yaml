@@ -1,0 +1,57 @@
+name: chizen_delivery
+description: "CHIZEN Delivery — تطبيق مندوب الطلبات والتوصيل المستقل لإدارة المهام ودورة التسليم الكاملة (Flutter أندرويد + ويندوز)"
+publish_to: "none"
+version: 1.0.0+1
+
+environment:
+  sdk: ">=3.5.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+
+  # Firebase — نفس مشروع cheezan-app (نسخ مثبّتة بدقة لضمان ثبات البناء)
+  firebase_core: 3.13.0
+  firebase_auth: 5.5.2
+  cloud_firestore: 5.6.6
+
+  # فتح الهاتف/واتساب/الخرائط
+  url_launcher: ^6.3.1
+
+  # سند التسليم: توليد ملف PDF حقيقي (من لقطة واجهة السند) ثم طباعته/حفظه
+  pdf: ^3.11.1
+  printing: ^5.13.2
+
+# ويندوز: نثبّت واجهة firebase_auth_platform_interface على النسخة 7.6.2 بالذات
+# لأن سكربت البناء يعدّل ملفها لتعطيل قنوات EventChannel (راجع
+# .github/scripts/patch_auth_eventchannels.ps1).
+dependency_overrides:
+  firebase_auth_platform_interface: 7.6.2
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true
+
+  assets:
+    - assets/images/
+    - assets/fonts/
+
+  fonts:
+    - family: Tajawal
+      fonts:
+        - asset: assets/fonts/Tajawal-Regular.ttf
+        - asset: assets/fonts/Tajawal-Medium.ttf
+          weight: 500
+        - asset: assets/fonts/Tajawal-Bold.ttf
+          weight: 700
+        - asset: assets/fonts/Tajawal-ExtraBold.ttf
+          weight: 800
+        - asset: assets/fonts/Tajawal-Black.ttf
+          weight: 900

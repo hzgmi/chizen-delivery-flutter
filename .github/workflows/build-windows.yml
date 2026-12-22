@@ -1,0 +1,165 @@
+name: Build Windows Desktop
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Windows desktop installer (Delivery)
+    runs-on: windows-2022
+    timeout-minutes: 75
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.29.3'
+          channel: stable
+          cache: true
+
+      - name: Flutter version
+        run: flutter --version
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      # ويندوز: تعطيل قنوات EventChannel في firebase_auth (انهيار أصلي بعد الدخول)
+      - name: Disable firebase_auth Windows EventChannels
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & "$env:GITHUB_WORKSPACE\.github\scripts\patch_auth_eventchannels.ps1"
+
+      - name: Check mirror token
+        shell: pwsh
+        env:
+          PUBLIC_REPO_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
+        run: |
+          if ($env:PUBLIC_REPO_TOKEN) { "HAS_MIRROR=1" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8 }
+          else { "HAS_MIRROR=0" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8 }
+
+      - name: Analyze (non-blocking)
+        continue-on-error: true
+        run: flutter analyze --no-fatal-infos
+
+      - name: Set up MSVC toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Patch Firebase SDK Snappy for non-AVX/BMI2 CPUs
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE\.github\scripts\patch_firebase_windows.ps1"
+
+      - name: Build Windows release
+        run: flutter build windows --release
+
+      - name: Patch Windows GLES2 blit fallback for older GPUs
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE\.github\scripts\patch_windows_gles2_blit.ps1"
+
+      - name: Stage app files
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path "build\windows" -Recurse -Filter "CHIZENDelivery.exe" |
+            Where-Object { $_.FullName -like "*\Release\*" } |
+            Select-Object -First 1
+          if (-not $exe) { throw "CHIZENDelivery.exe not found in build output" }
+          $releaseDir = $exe.Directory.FullName
+          Write-Host "Release dir: $releaseDir"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Get-ChildItem -Path $releaseDir -Force | Copy-Item -Destination dist -Recurse -Force
+          Get-ChildItem dist
+
+      - name: Build installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+          )
+          $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) { throw "ISCC.exe not found" }
+          & $iscc "installer\chizen-delivery.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE" }
+          $setup = "installer-output\CHIZEN-Delivery-Setup-1.0.0.exe"
+          if (-not (Test-Path $setup)) { throw "Installer not found: $setup" }
+          Compress-Archive -Path "dist\*" -DestinationPath "installer-output\CHIZEN-Delivery-1.0.0-windows-portable.zip" -Force
+          Get-ChildItem installer-output
+
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: chizen-delivery-windows-1.0.0
+          path: |
+            installer-output/CHIZEN-Delivery-Setup-1.0.0.exe
+            installer-output/CHIZEN-Delivery-1.0.0-windows-portable.zip
+          retention-days: 30
+
+      - name: Publish GitHub Release (Windows)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0-delivery-windows
+          name: CHIZEN Delivery 1.0.0 — Windows Desktop
+          make_latest: false
+          fail_on_unmatched_files: true
+          body: |
+            نسخة CHIZEN Delivery 1.0.0 لسطح المكتب (Windows 64-bit) — تطبيق مندوب الطلبات والتوصيل المستقل.
+
+            - `CHIZEN-Delivery-Setup-1.0.0.exe` — مثبّت ويندوز (اختصارات سطح المكتب وقائمة ابدأ)
+            - `CHIZEN-Delivery-1.0.0-windows-portable.zip` — نسخة محمولة بدون تثبيت
+
+            ملاحظات:
+            - المثبّت غير موقّع رقمياً؛ قد يظهر تحذير SmartScreen — اختر «مزيد من المعلومات» ثم «تشغيل على أي حال».
+            - يعمل على نفس قاعدة بيانات CHIZEN (Firestore `cheezan-app`) — لحسابات مندوب التوصيل (`delivery_mgr`) والمدير العام (`super_admin`).
+            - مُحسّن للأجهزة القديمة (بدون AVX/BMI2 + دعم GLES2 للمعالجات الرسومية القديمة) ويعمل على شاشات 1366×768.
+            - إصلاح انهيار ويندوز بعد تسجيل الدخول (تعطيل قنوات أحداث Firebase الأصلية + استقصاء دوري بدل الاشتراكات الحيّة).
+            - للتحقق من النسخة: يظهر في شاشة الإعدادات سطر «إصدار 2026-12-22 / delivery-1.0.0»، كما تُكتب سجلات التشخيص في `%LOCALAPPDATA%\CHIZENDelivery\diag.log`.
+            - يشمل: الطلبات المتاحة والمهام المسندة، دورة التسليم كاملة (قبول المهمة → استلام من المصدر → بدء التوصيل مع OTP → تأكيد التسليم)، تسجيل سبب تعذر التسليم/الإرجاع، متابعة COD والمبالغ المحصلة، سند التسليم وطباعة/PDF وإرسال للمحاسب، العمولات والأرباح (الفعلية من المحاسبة + تقدير متوقع)، سجل التسليمات والأرشيف، الإشعارات، الاتصال/واتساب/الخرائط، والإعدادات.
+            - واجهة عربية RTL متجاوبة مع حفظ الجلسة وإحصائيات يومية وأسبوعية وبحث وفلترة متقدمة.
+            - لا يتضمن وظائف المحاسب أو المورد أو الإدارة العامة؛ العمولات الفعلية تُعتمد من المحاسبة عند تأكيد السند.
+          files: |
+            installer-output/CHIZEN-Delivery-Setup-1.0.0.exe
+            installer-output/CHIZEN-Delivery-1.0.0-windows-portable.zip
+
+      - name: Mirror Windows files to public downloads repo
+        if: env.HAS_MIRROR == '1'
+        uses: softprops/action-gh-release@v2
+        with:
+          repository: hzgmi/chizen-downloads
+          token: ${{ secrets.PUBLIC_REPO_TOKEN }}
+          tag_name: v1.0.0-delivery-windows
+          name: CHIZEN Delivery 1.0.0 — Windows Desktop
+          make_latest: false
+          fail_on_unmatched_files: true
+          body: |
+            نسخة CHIZEN Delivery 1.0.0 لسطح المكتب (Windows 64-bit) — تطبيق مندوب الطلبات والتوصيل المستقل.
+
+            - `CHIZEN-Delivery-Setup-1.0.0.exe` — مثبّت ويندوز (اختصارات سطح المكتب وقائمة ابدأ)
+            - `CHIZEN-Delivery-1.0.0-windows-portable.zip` — نسخة محمولة بدون تثبيت
+
+            ملاحظات:
+            - المثبّت غير موقّع رقمياً؛ قد يظهر تحذير SmartScreen — اختر «مزيد من المعلومات» ثم «تشغيل على أي حال».
+            - يعمل على نفس قاعدة بيانات CHIZEN (Firestore `cheezan-app`) — لحسابات مندوب التوصيل (`delivery_mgr`) والمدير العام (`super_admin`).
+            - مُحسّن للأجهزة القديمة (بدون AVX/BMI2 + دعم GLES2 للمعالجات الرسومية القديمة) ويعمل على شاشات 1366×768.
+            - إصلاح انهيار ويندوز بعد تسجيل الدخول (تعطيل قنوات أحداث Firebase الأصلية + استقصاء دوري بدل الاشتراكات الحيّة).
+            - للتحقق من النسخة: يظهر في شاشة الإعدادات سطر «إصدار 2026-12-22 / delivery-1.0.0»، كما تُكتب سجلات التشخيص في `%LOCALAPPDATA%\CHIZENDelivery\diag.log`.
+            - يشمل: الطلبات المتاحة والمهام المسندة، دورة التسليم كاملة (قبول المهمة → استلام من المصدر → بدء التوصيل مع OTP → تأكيد التسليم)، تسجيل سبب تعذر التسليم/الإرجاع، متابعة COD والمبالغ المحصلة، سند التسليم وطباعة/PDF وإرسال للمحاسب، العمولات والأرباح (الفعلية من المحاسبة + تقدير متوقع)، سجل التسليمات والأرشيف، الإشعارات، الاتصال/واتساب/الخرائط، والإعدادات.
+            - واجهة عربية RTL متجاوبة مع حفظ الجلسة وإحصائيات يومية وأسبوعية وبحث وفلترة متقدمة.
+            - لا يتضمن وظائف المحاسب أو المورد أو الإدارة العامة؛ العمولات الفعلية تُعتمد من المحاسبة عند تأكيد السند.
+          files: |
+            installer-output/CHIZEN-Delivery-Setup-1.0.0.exe
+            installer-output/CHIZEN-Delivery-1.0.0-windows-portable.zip
