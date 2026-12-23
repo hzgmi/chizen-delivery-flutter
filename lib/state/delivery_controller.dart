@@ -4,6 +4,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/widgets.dart';
 
+import '../core/diag.dart';
 import '../core/format.dart';
 import '../data/delivery_service.dart';
 import '../data/firebase_bootstrap.dart';
@@ -23,6 +24,12 @@ class DeliveryController extends ChangeNotifier {
 
   bool _disposed = false;
   int _authSeq = 0;
+  String? _activeUid;
+
+  static const Duration _resolveTimeout = Duration(seconds: 15);
+  static const Duration _loadTimeout = Duration(seconds: 35);
+  static const Duration _signInTimeout = Duration(seconds: 30);
+  static const Duration _signOutTimeout = Duration(seconds: 10);
 
   DeliveryStatus status = DeliveryStatus.booting;
   String? bootstrapError;
@@ -109,6 +116,7 @@ class DeliveryController extends ChangeNotifier {
     status = DeliveryStatus.booting;
     bootstrapError = null;
     _notify();
+    Diag.trace('start: firebase init');
     var ok = FirebaseBootstrap.ready;
     if (!ok) ok = await FirebaseBootstrap.init();
     if (_disposed) return;
@@ -119,29 +127,52 @@ class DeliveryController extends ChangeNotifier {
       _notify();
       return;
     }
-    _service ??= DeliveryService(FirebaseFirestore.instance, FirebaseAuth.instance);
-    if (FirebaseBootstrap.noEventChannels) {
-      // ويندوز: لا نستمع لقناة auth-state الأصلية (تسبب انهياراً أصلياً).
-      // نستعيد الجلسة المحفوظة (Persistence.LOCAL) يدوياً إن وُجدت.
-      User? cached;
-      try {
-        cached = FirebaseAuth.instance.currentUser;
-      } catch (_) {
-        cached = null;
-      }
-      if (cached != null) {
-        _sessionUser = cached;
-        await _onAuthChanged(cached);
+    try {
+      _service ??=
+          DeliveryService(FirebaseFirestore.instance, FirebaseAuth.instance);
+      if (FirebaseBootstrap.noEventChannels) {
+        // ويندوز: لا نستمع لقناة auth-state الأصلية (تسبب انهياراً أصلياً).
+        // نستعيد الجلسة المحفوظة (Persistence.LOCAL) يدوياً إن وُجدت.
+        _restoreCachedSession();
         return;
       }
-      status = DeliveryStatus.signedOut;
+      _authSub ??= FirebaseAuth.instance.authStateChanges().listen(
+            (user) {
+              Diag.trace('auth event: ${user?.uid ?? 'null'}');
+              unawaited(_onAuthChanged(user));
+            },
+            onError: (Object e) {
+              Diag.trace('auth stream error: $e');
+            },
+          );
+      Diag.trace('start: auth listener attached');
+      // أندرويد: القناة الأصلية تسقط أول حدث (الحالة الأولية) فلا يصل حدث
+      // الجلسة المحفوظة عند الإقلاع. نتحقق من currentUser مباشرة أيضاً.
+      _restoreCachedSession();
+    } catch (e) {
+      if (_disposed) return;
+      status = DeliveryStatus.failure;
+      dataError = friendlyError(e);
+      bootstrapError = dataError;
       _notify();
+    }
+  }
+
+  void _restoreCachedSession() {
+    User? cached;
+    try {
+      cached = FirebaseAuth.instance.currentUser;
+    } catch (_) {
+      cached = null;
+    }
+    if (cached != null) {
+      Diag.trace('start: cached user uid=${cached.uid}');
+      unawaited(_onAuthChanged(cached));
       return;
     }
-    _authSub ??= FirebaseAuth.instance.authStateChanges().listen(
-          _onAuthChanged,
-          onError: (Object _) {},
-        );
+    Diag.trace('start: no cached user -> signedOut');
+    status = DeliveryStatus.signedOut;
+    _notify();
   }
 
   void _cancelLive() {
@@ -156,11 +187,41 @@ class DeliveryController extends ChangeNotifier {
   }
 
   Future<void> _onAuthChanged(User? user) async {
-    final seq = ++_authSeq;
-    _cancelLive();
-    signingIn = false;
+    if (_disposed) return;
     final service = _service;
     if (service == null) return;
+
+    if (signingIn) {
+      signingIn = false;
+      _notify();
+    }
+
+    if (user == null) {
+      if (status == DeliveryStatus.signedOut &&
+          me == null &&
+          _sessionUser == null &&
+          _activeUid == null) {
+        return;
+      }
+    } else {
+      // تجاهل الأحداث المكررة لنفس الجلسة (حدث auth-state + استدعاء مباشر بعد
+      // تسجيل الدخول) حتى لا يُعاد التحميل من الصفر أو تُلغى عملية جارية.
+      if (_sessionUser?.uid == user.uid &&
+          _activeUid == user.uid &&
+          (status == DeliveryStatus.loading ||
+              status == DeliveryStatus.ready)) {
+        Diag.trace('auth: duplicate event ignored uid=${user.uid}');
+        return;
+      }
+    }
+
+    final seq = ++_authSeq;
+    _cancelLive();
+    Diag.trace(
+      'auth changed: uid=${user?.uid ?? 'null'} prev=${status.name} seq=$seq',
+    );
+    _sessionUser = user;
+    _activeUid = user?.uid;
 
     if (user == null) {
       _clearData();
@@ -179,9 +240,19 @@ class DeliveryController extends ChangeNotifier {
 
     DeliveryResolution resolution;
     try {
-      resolution = await service.resolveDelivery(user);
+      resolution =
+          await service.resolveDelivery(user).timeout(_resolveTimeout);
+    } on TimeoutException {
+      if (seq != _authSeq || _disposed) return;
+      Diag.trace('resolveDelivery: TIMEOUT');
+      dataError =
+          'انتهت مهلة التحقق من حساب المندوب — تحقق من الاتصال بالإنترنت ثم أعد المحاولة.';
+      status = DeliveryStatus.failure;
+      _notify();
+      return;
     } catch (e) {
       if (seq != _authSeq || _disposed) return;
+      Diag.trace('resolveDelivery: error $e');
       dataError = friendlyError(e);
       status = DeliveryStatus.failure;
       _notify();
@@ -191,12 +262,14 @@ class DeliveryController extends ChangeNotifier {
 
     final profile = resolution.profile;
     if (profile == null || !profile.canUseApp) {
+      Diag.trace('resolveDelivery: denied role=${resolution.role}');
       authError = resolution.reason.isNotEmpty
           ? resolution.reason
           : 'هذا الحساب ليس حساب مندوب توصيل.';
       _sessionUser = null;
+      _activeUid = null;
       try {
-        await service.signOut();
+        await service.signOut().timeout(_signOutTimeout);
       } catch (_) {}
       if (seq != _authSeq || _disposed) return;
       me = null;
@@ -206,18 +279,33 @@ class DeliveryController extends ChangeNotifier {
       return;
     }
 
+    Diag.trace(
+      'resolveDelivery: ok uid=${profile.uid} role=${profile.role} super=${profile.isSuper}',
+    );
     me = profile;
     try {
-      final bundle = await service.loadAll(profile);
+      final bundle = await service.loadAll(profile).timeout(_loadTimeout);
       if (seq != _authSeq || _disposed) return;
       _applyBundle(bundle);
       authError = null;
       dataError = null;
       status = DeliveryStatus.ready;
       _notify();
+      Diag.trace(
+        'loadAll: ok orders=${orders.length} receipts=${receipts.length} '
+        'commissions=${commissions.length} seq=$seq',
+      );
       _startLive();
+    } on TimeoutException {
+      if (seq != _authSeq || _disposed) return;
+      Diag.trace('loadAll: TIMEOUT');
+      dataError =
+          'انتهت مهلة تحميل البيانات — تحقق من الاتصال بالإنترنت ثم أعد المحاولة.';
+      status = DeliveryStatus.failure;
+      _notify();
     } catch (e) {
       if (seq != _authSeq || _disposed) return;
+      Diag.trace('loadAll: error $e');
       dataError = friendlyError(e);
       status = DeliveryStatus.failure;
       _notify();
@@ -323,7 +411,7 @@ class DeliveryController extends ChangeNotifier {
     if (service == null || profile == null) return;
     final seq = _authSeq;
     try {
-      final bundle = await service.loadAll(profile);
+      final bundle = await service.loadAll(profile).timeout(_loadTimeout);
       if (seq != _authSeq || _disposed) return;
       _applyBundle(bundle);
       dataError = null;
@@ -341,11 +429,13 @@ class DeliveryController extends ChangeNotifier {
     final seq = _authSeq;
     String? err;
     try {
-      final bundle = await service.loadAll(profile);
+      final bundle = await service.loadAll(profile).timeout(_loadTimeout);
       if (seq == _authSeq && !_disposed) {
         _applyBundle(bundle);
         dataError = null;
       }
+    } on TimeoutException {
+      err = 'انتهت مهلة تحميل البيانات — تحقق من الاتصال بالإنترنت ثم أعد المحاولة.';
     } catch (e) {
       err = friendlyError(e);
     }
@@ -362,9 +452,14 @@ class DeliveryController extends ChangeNotifier {
       await start();
       return;
     }
-    final user = FirebaseBootstrap.noEventChannels
-        ? _sessionUser
-        : FirebaseAuth.instance.currentUser;
+    var user = _sessionUser;
+    if (user == null) {
+      try {
+        user = FirebaseAuth.instance.currentUser;
+      } catch (_) {
+        user = null;
+      }
+    }
     if (user == null) {
       status = DeliveryStatus.signedOut;
       _notify();
@@ -386,41 +481,49 @@ class DeliveryController extends ChangeNotifier {
     signingIn = true;
     authError = null;
     _notify();
+    Diag.trace('signIn: start');
+    User user;
     try {
-      final user = await service.signIn(email, password);
-      if (FirebaseBootstrap.noEventChannels) {
-        _sessionUser = user;
-        signingIn = false;
-        _notify();
-        await _onAuthChanged(user);
-      }
-      return null;
+      user = await service.signIn(email, password).timeout(_signInTimeout);
+      Diag.trace('signIn: ok uid=${user.uid}');
+    } on TimeoutException {
+      signingIn = false;
+      authError =
+          'انتهت مهلة تسجيل الدخول — تحقق من الاتصال بالإنترنت وحاول مجدداً';
+      _notify();
+      return authError;
     } on FirebaseAuthException catch (e) {
       signingIn = false;
       authError = mapAuthError(e);
+      Diag.trace('signIn: auth error ${e.code}');
       _notify();
       return authError;
     } catch (e) {
       signingIn = false;
       authError = friendlyError(e);
+      Diag.trace('signIn: error $e');
       _notify();
       return authError;
     }
+    if (_disposed) return null;
+    // لا نعتمد على حدث authStateChanges (قد لا يصل على أندرويد)؛ نكمل مباشرة.
+    signingIn = false;
+    Diag.trace('signIn: continue to load session');
+    await _onAuthChanged(user);
+    return null;
   }
 
   Future<void> signOut() async {
     final service = _service;
     if (service == null) return;
+    _cancelLive();
     try {
-      await service.signOut();
+      await service.signOut().timeout(_signOutTimeout);
     } catch (e) {
       authError = friendlyError(e);
-      _notify();
     }
-    _sessionUser = null;
-    if (FirebaseBootstrap.noEventChannels) {
-      await _onAuthChanged(null);
-    }
+    if (_disposed) return;
+    await _onAuthChanged(null);
   }
 
   Future<String?> sendPasswordReset(String email) async {

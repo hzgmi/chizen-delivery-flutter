@@ -74,4 +74,11 @@ abstract final class Diag {
       _failed = true;
     }
   }
+
+  /// يسجّل في ملف التشخيص على ويندوز وفي سجل `debugPrint` على كل المنصات
+  /// (يظهر في logcat على أندرويد عند بناء نسخة تصحيحية/تشخيصية).
+  static void trace(String message) {
+    log(message);
+    debugPrint('[CHIZEN-DLV] $message');
+  }
 }
